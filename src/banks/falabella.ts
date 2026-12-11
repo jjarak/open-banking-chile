@@ -91,8 +91,14 @@ async function login(page: Page, rut: string, password: string, debugLog: string
   // Fill RUT
   debugLog.push("3. Filling RUT...");
   progress("Ingresando RUT...");
-  const rutInput = page.getByRole("textbox", { name: "RUT", exact: true })
-    .or(page.locator('input[name*="rut"], input[id*="rut"], input[placeholder*="RUT"]').first());
+  // El modal de login usa #document. La home además tiene otro input con
+  // placeholder "Ingresa tu RUT" (simulador de crédito), así que el fallback
+  // genérico matchea 2 elementos: siempre acotar con .first() para no caer en
+  // strict mode violation.
+  const rutInput = page.locator("#document")
+    .or(page.getByRole("textbox", { name: "RUT", exact: true }))
+    .or(page.locator('input[name*="rut"], input[id*="rut"], input[placeholder*="RUT"]'))
+    .first();
   try {
     await rutInput.fill(rut, { timeout: 10000 });
   } catch {
@@ -101,8 +107,10 @@ async function login(page: Page, rut: string, password: string, debugLog: string
   }
   await delay(1000);
 
-  // Advance to password step (Falabella uses two-step modal)
-  await page.keyboard.press("Enter");
+  // Advance to password step (Falabella used a two-step modal; the current one
+  // shows RUT and clave together, so only press Enter if the clave isn't there).
+  const pwdVisible = await page.locator('input[type="password"]').first().isVisible().catch(() => false);
+  if (!pwdVisible) await page.keyboard.press("Enter");
   debugLog.push("  Pressed Enter to advance to password step");
   await delay(2000);
 
@@ -110,7 +118,7 @@ async function login(page: Page, rut: string, password: string, debugLog: string
   debugLog.push("4. Filling password...");
   progress("Ingresando clave...");
   const pwdInput = page.locator('input[type="password"]').first()
-    .or(page.getByRole("textbox", { name: /[Cc]lave/ }).first());
+    .or(page.getByRole("textbox", { name: /[Cc]lave/ }).first()).first();  // .or() puede resolver a varios: acotar
   try {
     await pwdInput.fill(password, { timeout: 10000 });
   } catch {
@@ -124,7 +132,7 @@ async function login(page: Page, rut: string, password: string, debugLog: string
   progress("Iniciando sesión...");
   // Try clicking submit button, fallback to Enter
   const submitBtn = page.locator('button[type="submit"], input[type="submit"]').first()
-    .or(page.getByRole("button", { name: /ingresar|entrar|btn-md/i }).first());
+    .or(page.getByRole("button", { name: /ingresar|entrar|btn-md/i }).first()).first();  // .or() puede resolver a varios: acotar
   try {
     await submitBtn.click({ timeout: 3000 });
   } catch {
@@ -388,7 +396,7 @@ async function scrapeCreditCard(page: Page, debugLog: string[], doScreenshots: b
   // Click on CMR product card
   const cmrLink = page.getByRole("link", { name: /CMR/ }).first()
     .or(page.locator("#cardDetail0, [id^='cardDetail']").first())
-    .or(page.locator("a, button, div").filter({ hasText: /CMR/i }).first());
+    .or(page.locator("a, button, div").filter({ hasText: /CMR/i }).first()).first();  // .or() puede resolver a varios: acotar
 
   if (!(await cmrLink.isVisible({ timeout: 5000 }).catch(() => false))) {
     debugLog.push("  [CMR] No CMR card found on dashboard");
