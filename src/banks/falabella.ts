@@ -46,9 +46,14 @@ async function launchPlaywright(options: ScraperOptions): Promise<{ browser: Bro
   const osToken = process.platform === "win32" ? "Windows NT 10.0; Win64; x64"
     : process.platform === "darwin" ? "Macintosh; Intel Mac OS X 10_15_7"
     : "X11; Linux x86_64";
+  // Locale/zona horaria de Chile: un navegador en en-US/UTC (default en CI)
+  // pidiendo una sesión bancaria chilena es otra señal para el antibot.
   const context = await browser.newContext({
     viewport: { width: 1280, height: 900 },
     userAgent: `Mozilla/5.0 (${osToken}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`,
+    locale: "es-CL",
+    timezoneId: "America/Santiago",
+    extraHTTPHeaders: { "Accept-Language": "es-CL,es;q=0.9,en;q=0.8" },
   });
 
   // Hide automation signals
@@ -148,6 +153,22 @@ async function login(page: Page, rut: string, password: string, debugLog: string
   // Try clicking submit button, fallback to Enter
   const submitBtn = page.locator('button[type="submit"], input[type="submit"]').first()
     .or(page.getByRole("button", { name: /ingresar|entrar|btn-md/i }).first()).first();  // .or() puede resolver a varios: acotar
+  // Registrar respuestas del servidor durante el login: si el banco rechaza,
+  // esto dice si fue el antibot/WAF (403/429 en el borde) o la app.
+  const loginResponses: string[] = [];
+  const onResponse = async (resp: import("playwright-core").Response) => {
+    const req = resp.request();
+    if (!["xhr", "fetch", "document"].includes(req.resourceType())) return;
+    const url = resp.url();
+    if (!/bancofalabella|falabella\.com/i.test(url)) return;
+    const status = resp.status();
+    if (status < 400 && !/login|auth|session|token/i.test(url)) return;
+    let body = "";
+    if (status >= 400) body = ((await resp.text().catch(() => "")) || "").replace(/\s+/g, " ").slice(0, 120);
+    loginResponses.push(`${status} ${req.method()} ${url.replace(/\?.*$/, "").slice(0, 100)}${body ? " :: " + body : ""}`);
+  };
+  page.on("response", onResponse);
+
   try {
     await submitBtn.click({ timeout: 3000 });
   } catch {
@@ -156,6 +177,8 @@ async function login(page: Page, rut: string, password: string, debugLog: string
 
   await settle(page);
   await delay(8000);
+  page.off("response", onResponse);
+  for (const r of loginResponses) debugLog.push(`  [login net] ${r}`);
   await screenshotIfEnabled(page, "03-after-login", doScreenshots, debugLog);
 
   // Close post-login popups
@@ -181,7 +204,8 @@ async function login(page: Page, rut: string, password: string, debugLog: string
   const modalText = await page.locator("#modal-message").textContent({ timeout: 2000 }).catch(() => null);
   if (modalText && /no lo podemos atender|int[eé]ntelo m[aá]s tarde/i.test(modalText)) {
     const ss = (await page.screenshot()).toString("base64");
-    return { success: false, error: `Banco rechazó el login: ${modalText.replace(/\s+/g, " ").trim().slice(0, 150)}`, screenshot: ss };
+    const net = loginResponses.length ? " | red: " + loginResponses.slice(-6).join(" || ") : "";
+    return { success: false, error: `Banco rechazó el login: ${modalText.replace(/\s+/g, " ").trim().slice(0, 150)}${net}`, screenshot: ss };
   }
   if (content.toLowerCase().includes("clave dinámica") || content.toLowerCase().includes("segundo factor")) {
     const ss = (await page.screenshot()).toString("base64");
