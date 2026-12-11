@@ -14,7 +14,7 @@ const CMR_WAIT_MS = 30_000;
 // ─── Browser helpers ─────────────────────────────────────────────
 
 async function launchPlaywright(options: ScraperOptions): Promise<{ browser: Browser; page: Page; debugLog: string[] }> {
-  const { chromePath, headful, onDebug } = options;
+  const { chromePath, headful, onDebug, proxy } = options;
   const debugLog: string[] = onDebug ? new DebugLog(onDebug) : [];
 
   const execPath = findChrome(chromePath);
@@ -26,9 +26,21 @@ async function launchPlaywright(options: ScraperOptions): Promise<{ browser: Bro
     );
   }
 
+  // Proxy opcional (ej. Cloudflare WARP en modo proxy en CI). Se aceptan
+  // credenciales en la URL: Playwright las quiere separadas.
+  let proxyOpt: { server: string; username?: string; password?: string } | undefined;
+  if (proxy) {
+    const u = new URL(proxy);
+    proxyOpt = { server: `${u.protocol}//${u.host}` };
+    if (u.username) proxyOpt.username = decodeURIComponent(u.username);
+    if (u.password) proxyOpt.password = decodeURIComponent(u.password);
+    debugLog.push(`  Usando proxy ${proxyOpt.server}`);
+  }
+
   const browser = await chromium.launch({
     executablePath: execPath,
     headless: !headful,
+    ...(proxyOpt ? { proxy: proxyOpt } : {}),
     args: [
       "--no-sandbox",
       "--disable-setuid-sandbox",
@@ -39,9 +51,21 @@ async function launchPlaywright(options: ScraperOptions): Promise<{ browser: Bro
     ],
   });
 
+  // User-agent coherente con el Chrome real (versión y SO): un UA fijo viejo
+  // (Chrome/131) no calza con los client hints que manda el navegador, una
+  // señal típica para los antibots.
+  const major = (browser.version().match(/^(\d+)/) || [])[1] || "131";
+  const osToken = process.platform === "win32" ? "Windows NT 10.0; Win64; x64"
+    : process.platform === "darwin" ? "Macintosh; Intel Mac OS X 10_15_7"
+    : "X11; Linux x86_64";
+  // Locale/zona horaria de Chile: un navegador en en-US/UTC (default en CI)
+  // pidiendo una sesión bancaria chilena es otra señal para el antibot.
   const context = await browser.newContext({
     viewport: { width: 1280, height: 900 },
-    userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    userAgent: `Mozilla/5.0 (${osToken}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`,
+    locale: "es-CL",
+    timezoneId: "America/Santiago",
+    extraHTTPHeaders: { "Accept-Language": "es-CL,es;q=0.9,en;q=0.8" },
   });
 
   // Hide automation signals
@@ -63,12 +87,50 @@ async function screenshotIfEnabled(page: Page, name: string, enabled: boolean, d
   return undefined;
 }
 
+// Espera acotada a que la red se calme. Con un UA de Chrome normal el sitio
+// carga scripts de marketing que mantienen conexiones abiertas y "networkidle"
+// puede no llegar nunca: nunca bloquear el flujo por eso.
+async function settle(page: Page, timeout = 10000): Promise<void> {
+  await page.waitForLoadState("networkidle", { timeout }).catch(() => {});
+}
+
+// Cierra popups post-login que interceptan los clicks: el modal de marketing
+// (<app-marketing> con backdrop #background-shadow) y #modal-message. Intenta
+// primero cerrarlos como un usuario (botón cerrar / Escape) y, si el overlay
+// sigue, lo saca del DOM. Es seguro llamarla aunque no haya nada abierto.
+async function dismissPopups(page: Page, debugLog: string[]): Promise<void> {
+  const overlay = page.locator("app-marketing #background-shadow.visible, #modal-message .ModalMessage_show__ZcTuZ, [class*='ModalMessage_show']");
+  if (!(await overlay.first().isVisible({ timeout: 1500 }).catch(() => false))) return;
+  debugLog.push("  Popup detectado, cerrando...");
+  const closeBtn = page.locator("app-marketing, #modal-message")
+    .locator("button, a, [role='button'], [class*='close'], [aria-label*='errar']")
+    .filter({ hasText: /cerrar|close|×|✕|no,? gracias|entendido|ahora no/i })
+    .or(page.locator("app-marketing [class*='close'], app-marketing [aria-label*='errar'], #modal-message [class*='close']"))
+    .first();
+  if (await closeBtn.isVisible({ timeout: 1000 }).catch(() => false)) {
+    await closeBtn.click({ timeout: 3000 }).catch(() => {});
+    await delay(1000);
+  }
+  if (await overlay.first().isVisible({ timeout: 500 }).catch(() => false)) {
+    await page.keyboard.press("Escape").catch(() => {});
+    await delay(1000);
+  }
+  if (await overlay.first().isVisible({ timeout: 500 }).catch(() => false)) {
+    await page.evaluate(() => {
+      document.querySelectorAll("app-marketing").forEach((el) => el.remove());
+      document.querySelectorAll("#background-shadow").forEach((el) => el.remove());
+    }).catch(() => {});
+    debugLog.push("  Popup de marketing removido del DOM");
+  }
+}
+
 // ─── Login ───────────────────────────────────────────────────────
 
 async function login(page: Page, rut: string, password: string, debugLog: string[], doScreenshots: boolean, progress: (s: string) => void): Promise<{ success: true } | { success: false; error: string; screenshot?: string }> {
   debugLog.push("1. Navigating to bank homepage...");
   progress("Abriendo sitio del banco...");
-  await page.goto(BANK_URL, { waitUntil: "networkidle" });
+  await page.goto(BANK_URL, { waitUntil: "domcontentloaded", timeout: 45000 });
+  await settle(page);
   await delay(2000);
 
   // Dismiss banners/popups
@@ -84,15 +146,21 @@ async function login(page: Page, rut: string, password: string, debugLog: string
   try {
     await page.locator('a, button').filter({ hasText: "Mi cuenta" }).first().click({ timeout: 5000 });
   } catch { /* may cause navigation context change */ }
-  await page.waitForLoadState("networkidle").catch(() => {});
+  await settle(page);
   await delay(3000);
   await screenshotIfEnabled(page, "02-login-form", doScreenshots, debugLog);
 
   // Fill RUT
   debugLog.push("3. Filling RUT...");
   progress("Ingresando RUT...");
-  const rutInput = page.getByRole("textbox", { name: "RUT", exact: true })
-    .or(page.locator('input[name*="rut"], input[id*="rut"], input[placeholder*="RUT"]').first());
+  // El modal de login usa #document. La home además tiene otro input con
+  // placeholder "Ingresa tu RUT" (simulador de crédito), así que el fallback
+  // genérico matchea 2 elementos: siempre acotar con .first() para no caer en
+  // strict mode violation.
+  const rutInput = page.locator("#document")
+    .or(page.getByRole("textbox", { name: "RUT", exact: true }))
+    .or(page.locator('input[name*="rut"], input[id*="rut"], input[placeholder*="RUT"]'))
+    .first();
   try {
     await rutInput.fill(rut, { timeout: 10000 });
   } catch {
@@ -101,8 +169,10 @@ async function login(page: Page, rut: string, password: string, debugLog: string
   }
   await delay(1000);
 
-  // Advance to password step (Falabella uses two-step modal)
-  await page.keyboard.press("Enter");
+  // Advance to password step (Falabella used a two-step modal; the current one
+  // shows RUT and clave together, so only press Enter if the clave isn't there).
+  const pwdVisible = await page.locator('input[type="password"]').first().isVisible().catch(() => false);
+  if (!pwdVisible) await page.keyboard.press("Enter");
   debugLog.push("  Pressed Enter to advance to password step");
   await delay(2000);
 
@@ -110,7 +180,7 @@ async function login(page: Page, rut: string, password: string, debugLog: string
   debugLog.push("4. Filling password...");
   progress("Ingresando clave...");
   const pwdInput = page.locator('input[type="password"]').first()
-    .or(page.getByRole("textbox", { name: /[Cc]lave/ }).first());
+    .or(page.getByRole("textbox", { name: /[Cc]lave/ }).first()).first();  // .or() puede resolver a varios: acotar
   try {
     await pwdInput.fill(password, { timeout: 10000 });
   } catch {
@@ -124,15 +194,45 @@ async function login(page: Page, rut: string, password: string, debugLog: string
   progress("Iniciando sesión...");
   // Try clicking submit button, fallback to Enter
   const submitBtn = page.locator('button[type="submit"], input[type="submit"]').first()
-    .or(page.getByRole("button", { name: /ingresar|entrar|btn-md/i }).first());
+    .or(page.getByRole("button", { name: /ingresar|entrar|btn-md/i }).first()).first();  // .or() puede resolver a varios: acotar
+  // Registrar respuestas del servidor durante el login: si el banco rechaza,
+  // esto dice si fue el antibot/WAF (403/429 en el borde) o la app.
+  const loginResponses: string[] = [];
+  const onResponse = async (resp: import("playwright-core").Response) => {
+    const req = resp.request();
+    if (!["xhr", "fetch", "document"].includes(req.resourceType())) return;
+    const url = resp.url();
+    if (/google|facebook|criteo|doubleclick|hotjar|clarity|analytics|tiktok|bing/i.test(url)) return;
+    const status = resp.status();
+    if (loginResponses.length >= 25) return;
+    // Cuerpo solo si parece un error (sin tokens de sesiones exitosas).
+    let body = "";
+    if (req.resourceType() !== "document") {
+      const t = ((await resp.text().catch(() => "")) || "").replace(/\s+/g, " ");
+      if (status >= 400 || /error|rechaz|bloque|denied|forbidden|challenge|captcha/i.test(t)) body = t.slice(0, 160);
+    }
+    loginResponses.push(`${status} ${req.method()} ${url.replace(/\?.*$/, "").slice(0, 100)}${body ? " :: " + body : ""}`);
+  };
+  page.on("response", onResponse);
+  // Requests que mueren sin respuesta (conexión cortada/bloqueada en el borde).
+  const onFailed = (req: import("playwright-core").Request) => {
+    const url = req.url();
+    if (/google|facebook|criteo|doubleclick|hotjar|clarity|analytics|tiktok|bing/i.test(url)) return;
+    loginResponses.push(`FAILED ${req.method()} ${url.replace(/\?.*$/, "").slice(0, 100)} :: ${req.failure()?.errorText ?? "?"}`);
+  };
+  page.on("requestfailed", onFailed);
+
   try {
     await submitBtn.click({ timeout: 3000 });
   } catch {
     await page.keyboard.press("Enter");
   }
 
-  await page.waitForLoadState("networkidle").catch(() => {});
+  await settle(page);
   await delay(8000);
+  page.off("response", onResponse);
+  page.off("requestfailed", onFailed);
+  for (const r of loginResponses) debugLog.push(`  [login net] ${r}`);
   await screenshotIfEnabled(page, "03-after-login", doScreenshots, debugLog);
 
   // Close post-login popups
@@ -152,6 +252,17 @@ async function login(page: Page, rut: string, password: string, debugLog: string
 
   // 2FA check
   const content = await page.content();
+  // Rechazo genérico del banco (modal #modal-message): el login no entra y la
+  // página queda en la portada pública. Sin esto, el flujo sigue y falla más
+  // adelante con un timeout de click confuso.
+  const modalText = await page.locator("#modal-message").textContent({ timeout: 2000 }).catch(() => null);
+  if (modalText && /no lo podemos atender|int[eé]ntelo m[aá]s tarde/i.test(modalText)) {
+    const ss = (await page.screenshot()).toString("base64");
+    const key = loginResponses.filter((r) => /authentication|login|captcha|challenge|FAILED|web2|bff/i.test(r));
+    const rest = loginResponses.filter((r) => !key.includes(r)).slice(0, 6);
+    const net = loginResponses.length ? " | red: " + [...key, ...rest].join(" || ") : " | red: (sin respuestas)";
+    return { success: false, error: `Banco rechazó el login: ${modalText.replace(/\s+/g, " ").trim().slice(0, 150)}${net}`, screenshot: ss };
+  }
   if (content.toLowerCase().includes("clave dinámica") || content.toLowerCase().includes("segundo factor")) {
     const ss = (await page.screenshot()).toString("base64");
     return { success: false, error: "El banco pide clave dinámica (2FA).", screenshot: ss };
@@ -179,12 +290,13 @@ async function scrapeAccountMovements(page: Page, debugLog: string[], doScreensh
   progress("Buscando cartola de cuenta...");
 
   // Try clicking on Cuenta Corriente product card
+  await dismissPopups(page, debugLog);
   const ccLink = page.getByRole("link", { name: /Cuenta Corriente \d/ });
   let navigated = false;
 
   if (await ccLink.isVisible({ timeout: 5000 }).catch(() => false)) {
     await ccLink.click();
-    await page.waitForLoadState("networkidle").catch(() => {});
+    await settle(page);
     await delay(3000);
     navigated = true;
   }
@@ -386,17 +498,34 @@ async function scrapeCreditCard(page: Page, debugLog: string[], doScreenshots: b
   if (cupoData) Object.assign(creditCard, cupoData);
 
   // Click on CMR product card
-  const cmrLink = page.getByRole("link", { name: /CMR/ }).first()
-    .or(page.locator("#cardDetail0, [id^='cardDetail']").first())
-    .or(page.locator("a, button, div").filter({ hasText: /CMR/i }).first());
+  // Se prueban en orden: la fila del producto en "Mis productos" (link cuyo
+  // nombre incluye los 4 dígitos, ej. "CMR Mastercard Elite •••• 9479"), los
+  // ids históricos y por último cualquier link con CMR. Ojo: el logo "CMR
+  // Falabella" del header también es un link y aparece antes en el DOM, por
+  // eso no se puede usar un único .or().first() con el selector genérico.
+  const candidates = [
+    page.getByRole("link", { name: /CMR[\s\S]*\d{4}/ }).first(),
+    page.locator("#cardDetail0, [id^='cardDetail']").first(),
+    page.getByRole("link", { name: /CMR/ }).filter({ hasNotText: /^\s*CMR\s*Falabella\s*$/i }).first(),
+    page.locator("a, button, div").filter({ hasText: /CMR/i }).first(),
+  ];
+  let cmrLink = null as (typeof candidates)[number] | null;
+  for (let i = 0; i < candidates.length; i++) {
+    if (await candidates[i].isVisible({ timeout: 1500 }).catch(() => false)) {
+      cmrLink = candidates[i];
+      debugLog.push(`  [CMR] Card link: candidato ${i} ("${((await cmrLink.textContent().catch(() => "")) || "").replace(/\s+/g, " ").trim().slice(0, 60)}")`);
+      break;
+    }
+  }
 
-  if (!(await cmrLink.isVisible({ timeout: 5000 }).catch(() => false))) {
+  if (!cmrLink) {
     debugLog.push("  [CMR] No CMR card found on dashboard");
     return { movements: [], creditCard };
   }
 
+  await dismissPopups(page, debugLog);
   await cmrLink.click();
-  await page.waitForLoadState("networkidle").catch(() => {});
+  await settle(page);
   await delay(5000);
   await screenshotIfEnabled(page, "06-cmr-card", doScreenshots, debugLog);
 
@@ -898,7 +1027,8 @@ async function scrapeFalabella(options: ScraperOptions): Promise<ScrapeResult> {
     // Phase 2: CMR credit card — navigate back to dashboard first
     debugLog.push("  Navigating back to dashboard for CMR...");
     progress("Navegando a tarjeta de crédito...");
-    await page.goto(dashboardUrl, { waitUntil: "networkidle" });
+    await page.goto(dashboardUrl, { waitUntil: "domcontentloaded", timeout: 45000 });
+    await settle(page);
     await delay(2000);
 
     // Close popups again

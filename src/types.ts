@@ -125,6 +125,8 @@ export interface ScraperOptions extends BankCredentials {
   saveScreenshots?: boolean;
   /** Si es true, usa headless: false (para debugging visual) */
   headful?: boolean;
+  /** Proxy para el navegador, ej: "socks5://127.0.0.1:40000" o "http://user:pass@host:port" (por ahora solo Falabella) */
+  proxy?: string;
   /** Filtro Titular/Adicional para TC (ej: "T" = titular, "A" = adicional, "B" = todos). Default: "B" */
   owner?: "T" | "A" | "B";
   /** Callback de progreso para mostrar estado al usuario */
