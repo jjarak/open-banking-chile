@@ -82,6 +82,36 @@ async function settle(page: Page, timeout = 10000): Promise<void> {
   await page.waitForLoadState("networkidle", { timeout }).catch(() => {});
 }
 
+// Cierra popups post-login que interceptan los clicks: el modal de marketing
+// (<app-marketing> con backdrop #background-shadow) y #modal-message. Intenta
+// primero cerrarlos como un usuario (botón cerrar / Escape) y, si el overlay
+// sigue, lo saca del DOM. Es seguro llamarla aunque no haya nada abierto.
+async function dismissPopups(page: Page, debugLog: string[]): Promise<void> {
+  const overlay = page.locator("app-marketing #background-shadow.visible, #modal-message .ModalMessage_show__ZcTuZ, [class*='ModalMessage_show']");
+  if (!(await overlay.first().isVisible({ timeout: 1500 }).catch(() => false))) return;
+  debugLog.push("  Popup detectado, cerrando...");
+  const closeBtn = page.locator("app-marketing, #modal-message")
+    .locator("button, a, [role='button'], [class*='close'], [aria-label*='errar']")
+    .filter({ hasText: /cerrar|close|×|✕|no,? gracias|entendido|ahora no/i })
+    .or(page.locator("app-marketing [class*='close'], app-marketing [aria-label*='errar'], #modal-message [class*='close']"))
+    .first();
+  if (await closeBtn.isVisible({ timeout: 1000 }).catch(() => false)) {
+    await closeBtn.click({ timeout: 3000 }).catch(() => {});
+    await delay(1000);
+  }
+  if (await overlay.first().isVisible({ timeout: 500 }).catch(() => false)) {
+    await page.keyboard.press("Escape").catch(() => {});
+    await delay(1000);
+  }
+  if (await overlay.first().isVisible({ timeout: 500 }).catch(() => false)) {
+    await page.evaluate(() => {
+      document.querySelectorAll("app-marketing").forEach((el) => el.remove());
+      document.querySelectorAll("#background-shadow").forEach((el) => el.remove());
+    }).catch(() => {});
+    debugLog.push("  Popup de marketing removido del DOM");
+  }
+}
+
 // ─── Login ───────────────────────────────────────────────────────
 
 async function login(page: Page, rut: string, password: string, debugLog: string[], doScreenshots: boolean, progress: (s: string) => void): Promise<{ success: true } | { success: false; error: string; screenshot?: string }> {
@@ -234,6 +264,7 @@ async function scrapeAccountMovements(page: Page, debugLog: string[], doScreensh
   progress("Buscando cartola de cuenta...");
 
   // Try clicking on Cuenta Corriente product card
+  await dismissPopups(page, debugLog);
   const ccLink = page.getByRole("link", { name: /Cuenta Corriente \d/ });
   let navigated = false;
 
@@ -466,6 +497,7 @@ async function scrapeCreditCard(page: Page, debugLog: string[], doScreenshots: b
     return { movements: [], creditCard };
   }
 
+  await dismissPopups(page, debugLog);
   await cmrLink.click();
   await settle(page);
   await delay(5000);
