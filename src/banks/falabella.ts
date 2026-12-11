@@ -160,6 +160,14 @@ async function login(page: Page, rut: string, password: string, debugLog: string
 
   // 2FA check
   const content = await page.content();
+  // Rechazo genérico del banco (modal #modal-message): el login no entra y la
+  // página queda en la portada pública. Sin esto, el flujo sigue y falla más
+  // adelante con un timeout de click confuso.
+  const modalText = await page.locator("#modal-message").textContent({ timeout: 2000 }).catch(() => null);
+  if (modalText && /no lo podemos atender|int[eé]ntelo m[aá]s tarde/i.test(modalText)) {
+    const ss = (await page.screenshot()).toString("base64");
+    return { success: false, error: `Banco rechazó el login: ${modalText.replace(/\s+/g, " ").trim().slice(0, 150)}`, screenshot: ss };
+  }
   if (content.toLowerCase().includes("clave dinámica") || content.toLowerCase().includes("segundo factor")) {
     const ss = (await page.screenshot()).toString("base64");
     return { success: false, error: "El banco pide clave dinámica (2FA).", screenshot: ss };
