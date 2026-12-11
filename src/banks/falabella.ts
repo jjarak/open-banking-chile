@@ -14,7 +14,7 @@ const CMR_WAIT_MS = 30_000;
 // ─── Browser helpers ─────────────────────────────────────────────
 
 async function launchPlaywright(options: ScraperOptions): Promise<{ browser: Browser; page: Page; debugLog: string[] }> {
-  const { chromePath, headful, onDebug } = options;
+  const { chromePath, headful, onDebug, proxy } = options;
   const debugLog: string[] = onDebug ? new DebugLog(onDebug) : [];
 
   const execPath = findChrome(chromePath);
@@ -26,9 +26,21 @@ async function launchPlaywright(options: ScraperOptions): Promise<{ browser: Bro
     );
   }
 
+  // Proxy opcional (ej. Cloudflare WARP en modo proxy en CI). Se aceptan
+  // credenciales en la URL: Playwright las quiere separadas.
+  let proxyOpt: { server: string; username?: string; password?: string } | undefined;
+  if (proxy) {
+    const u = new URL(proxy);
+    proxyOpt = { server: `${u.protocol}//${u.host}` };
+    if (u.username) proxyOpt.username = decodeURIComponent(u.username);
+    if (u.password) proxyOpt.password = decodeURIComponent(u.password);
+    debugLog.push(`  Usando proxy ${proxyOpt.server}`);
+  }
+
   const browser = await chromium.launch({
     executablePath: execPath,
     headless: !headful,
+    ...(proxyOpt ? { proxy: proxyOpt } : {}),
     args: [
       "--no-sandbox",
       "--disable-setuid-sandbox",
