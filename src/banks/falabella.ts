@@ -190,11 +190,15 @@ async function login(page: Page, rut: string, password: string, debugLog: string
     const req = resp.request();
     if (!["xhr", "fetch", "document"].includes(req.resourceType())) return;
     const url = resp.url();
-    if (!/bancofalabella|falabella\.com/i.test(url)) return;
+    if (/google|facebook|criteo|doubleclick|hotjar|clarity|analytics|tiktok|bing/i.test(url)) return;
     const status = resp.status();
-    if (status < 400 && !/login|auth|session|token/i.test(url)) return;
+    if (loginResponses.length >= 25) return;
+    // Cuerpo solo si parece un error (sin tokens de sesiones exitosas).
     let body = "";
-    if (status >= 400) body = ((await resp.text().catch(() => "")) || "").replace(/\s+/g, " ").slice(0, 120);
+    if (req.resourceType() !== "document") {
+      const t = ((await resp.text().catch(() => "")) || "").replace(/\s+/g, " ");
+      if (status >= 400 || /error|rechaz|bloque|denied|forbidden|challenge|captcha/i.test(t)) body = t.slice(0, 160);
+    }
     loginResponses.push(`${status} ${req.method()} ${url.replace(/\?.*$/, "").slice(0, 100)}${body ? " :: " + body : ""}`);
   };
   page.on("response", onResponse);
@@ -234,7 +238,9 @@ async function login(page: Page, rut: string, password: string, debugLog: string
   const modalText = await page.locator("#modal-message").textContent({ timeout: 2000 }).catch(() => null);
   if (modalText && /no lo podemos atender|int[eé]ntelo m[aá]s tarde/i.test(modalText)) {
     const ss = (await page.screenshot()).toString("base64");
-    const net = loginResponses.length ? " | red: " + loginResponses.slice(-6).join(" || ") : "";
+    const key = loginResponses.filter((r) => /authentication|login|captcha|challenge/i.test(r));
+    const rest = loginResponses.filter((r) => !key.includes(r)).slice(0, 6);
+    const net = loginResponses.length ? " | red: " + [...key, ...rest].join(" || ") : " | red: (sin respuestas)";
     return { success: false, error: `Banco rechazó el login: ${modalText.replace(/\s+/g, " ").trim().slice(0, 150)}${net}`, screenshot: ss };
   }
   if (content.toLowerCase().includes("clave dinámica") || content.toLowerCase().includes("segundo factor")) {
