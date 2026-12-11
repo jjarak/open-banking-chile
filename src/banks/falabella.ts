@@ -202,6 +202,13 @@ async function login(page: Page, rut: string, password: string, debugLog: string
     loginResponses.push(`${status} ${req.method()} ${url.replace(/\?.*$/, "").slice(0, 100)}${body ? " :: " + body : ""}`);
   };
   page.on("response", onResponse);
+  // Requests que mueren sin respuesta (conexión cortada/bloqueada en el borde).
+  const onFailed = (req: import("playwright-core").Request) => {
+    const url = req.url();
+    if (/google|facebook|criteo|doubleclick|hotjar|clarity|analytics|tiktok|bing/i.test(url)) return;
+    loginResponses.push(`FAILED ${req.method()} ${url.replace(/\?.*$/, "").slice(0, 100)} :: ${req.failure()?.errorText ?? "?"}`);
+  };
+  page.on("requestfailed", onFailed);
 
   try {
     await submitBtn.click({ timeout: 3000 });
@@ -212,6 +219,7 @@ async function login(page: Page, rut: string, password: string, debugLog: string
   await settle(page);
   await delay(8000);
   page.off("response", onResponse);
+  page.off("requestfailed", onFailed);
   for (const r of loginResponses) debugLog.push(`  [login net] ${r}`);
   await screenshotIfEnabled(page, "03-after-login", doScreenshots, debugLog);
 
@@ -238,7 +246,7 @@ async function login(page: Page, rut: string, password: string, debugLog: string
   const modalText = await page.locator("#modal-message").textContent({ timeout: 2000 }).catch(() => null);
   if (modalText && /no lo podemos atender|int[eé]ntelo m[aá]s tarde/i.test(modalText)) {
     const ss = (await page.screenshot()).toString("base64");
-    const key = loginResponses.filter((r) => /authentication|login|captcha|challenge/i.test(r));
+    const key = loginResponses.filter((r) => /authentication|login|captcha|challenge|FAILED|web2|bff/i.test(r));
     const rest = loginResponses.filter((r) => !key.includes(r)).slice(0, 6);
     const net = loginResponses.length ? " | red: " + [...key, ...rest].join(" || ") : " | red: (sin respuestas)";
     return { success: false, error: `Banco rechazó el login: ${modalText.replace(/\s+/g, " ").trim().slice(0, 150)}${net}`, screenshot: ss };
