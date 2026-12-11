@@ -39,9 +39,16 @@ async function launchPlaywright(options: ScraperOptions): Promise<{ browser: Bro
     ],
   });
 
+  // User-agent coherente con el Chrome real (versión y SO): un UA fijo viejo
+  // (Chrome/131) no calza con los client hints que manda el navegador, una
+  // señal típica para los antibots.
+  const major = (browser.version().match(/^(\d+)/) || [])[1] || "131";
+  const osToken = process.platform === "win32" ? "Windows NT 10.0; Win64; x64"
+    : process.platform === "darwin" ? "Macintosh; Intel Mac OS X 10_15_7"
+    : "X11; Linux x86_64";
   const context = await browser.newContext({
     viewport: { width: 1280, height: 900 },
-    userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    userAgent: `Mozilla/5.0 (${osToken}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`,
   });
 
   // Hide automation signals
@@ -63,12 +70,20 @@ async function screenshotIfEnabled(page: Page, name: string, enabled: boolean, d
   return undefined;
 }
 
+// Espera acotada a que la red se calme. Con un UA de Chrome normal el sitio
+// carga scripts de marketing que mantienen conexiones abiertas y "networkidle"
+// puede no llegar nunca: nunca bloquear el flujo por eso.
+async function settle(page: Page, timeout = 10000): Promise<void> {
+  await page.waitForLoadState("networkidle", { timeout }).catch(() => {});
+}
+
 // ─── Login ───────────────────────────────────────────────────────
 
 async function login(page: Page, rut: string, password: string, debugLog: string[], doScreenshots: boolean, progress: (s: string) => void): Promise<{ success: true } | { success: false; error: string; screenshot?: string }> {
   debugLog.push("1. Navigating to bank homepage...");
   progress("Abriendo sitio del banco...");
-  await page.goto(BANK_URL, { waitUntil: "networkidle" });
+  await page.goto(BANK_URL, { waitUntil: "domcontentloaded", timeout: 45000 });
+  await settle(page);
   await delay(2000);
 
   // Dismiss banners/popups
@@ -84,7 +99,7 @@ async function login(page: Page, rut: string, password: string, debugLog: string
   try {
     await page.locator('a, button').filter({ hasText: "Mi cuenta" }).first().click({ timeout: 5000 });
   } catch { /* may cause navigation context change */ }
-  await page.waitForLoadState("networkidle").catch(() => {});
+  await settle(page);
   await delay(3000);
   await screenshotIfEnabled(page, "02-login-form", doScreenshots, debugLog);
 
@@ -139,7 +154,7 @@ async function login(page: Page, rut: string, password: string, debugLog: string
     await page.keyboard.press("Enter");
   }
 
-  await page.waitForLoadState("networkidle").catch(() => {});
+  await settle(page);
   await delay(8000);
   await screenshotIfEnabled(page, "03-after-login", doScreenshots, debugLog);
 
@@ -200,7 +215,7 @@ async function scrapeAccountMovements(page: Page, debugLog: string[], doScreensh
 
   if (await ccLink.isVisible({ timeout: 5000 }).catch(() => false)) {
     await ccLink.click();
-    await page.waitForLoadState("networkidle").catch(() => {});
+    await settle(page);
     await delay(3000);
     navigated = true;
   }
@@ -402,17 +417,33 @@ async function scrapeCreditCard(page: Page, debugLog: string[], doScreenshots: b
   if (cupoData) Object.assign(creditCard, cupoData);
 
   // Click on CMR product card
-  const cmrLink = page.getByRole("link", { name: /CMR/ }).first()
-    .or(page.locator("#cardDetail0, [id^='cardDetail']").first())
-    .or(page.locator("a, button, div").filter({ hasText: /CMR/i }).first()).first();  // .or() puede resolver a varios: acotar
+  // Se prueban en orden: la fila del producto en "Mis productos" (link cuyo
+  // nombre incluye los 4 dígitos, ej. "CMR Mastercard Elite •••• 9479"), los
+  // ids históricos y por último cualquier link con CMR. Ojo: el logo "CMR
+  // Falabella" del header también es un link y aparece antes en el DOM, por
+  // eso no se puede usar un único .or().first() con el selector genérico.
+  const candidates = [
+    page.getByRole("link", { name: /CMR[\s\S]*\d{4}/ }).first(),
+    page.locator("#cardDetail0, [id^='cardDetail']").first(),
+    page.getByRole("link", { name: /CMR/ }).filter({ hasNotText: /^\s*CMR\s*Falabella\s*$/i }).first(),
+    page.locator("a, button, div").filter({ hasText: /CMR/i }).first(),
+  ];
+  let cmrLink = null as (typeof candidates)[number] | null;
+  for (let i = 0; i < candidates.length; i++) {
+    if (await candidates[i].isVisible({ timeout: 1500 }).catch(() => false)) {
+      cmrLink = candidates[i];
+      debugLog.push(`  [CMR] Card link: candidato ${i} ("${((await cmrLink.textContent().catch(() => "")) || "").replace(/\s+/g, " ").trim().slice(0, 60)}")`);
+      break;
+    }
+  }
 
-  if (!(await cmrLink.isVisible({ timeout: 5000 }).catch(() => false))) {
+  if (!cmrLink) {
     debugLog.push("  [CMR] No CMR card found on dashboard");
     return { movements: [], creditCard };
   }
 
   await cmrLink.click();
-  await page.waitForLoadState("networkidle").catch(() => {});
+  await settle(page);
   await delay(5000);
   await screenshotIfEnabled(page, "06-cmr-card", doScreenshots, debugLog);
 
@@ -914,7 +945,8 @@ async function scrapeFalabella(options: ScraperOptions): Promise<ScrapeResult> {
     // Phase 2: CMR credit card — navigate back to dashboard first
     debugLog.push("  Navigating back to dashboard for CMR...");
     progress("Navegando a tarjeta de crédito...");
-    await page.goto(dashboardUrl, { waitUntil: "networkidle" });
+    await page.goto(dashboardUrl, { waitUntil: "domcontentloaded", timeout: 45000 });
+    await settle(page);
     await delay(2000);
 
     // Close popups again
