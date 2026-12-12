@@ -270,6 +270,7 @@ Campos opcionales en `BankMovement`:
 | `card`         | Máscara de la tarjeta, ej: `"****8335"` (BChile, Falabella)                 |
 | `installments` | Cuotas en formato `NN/NN`, ej: `"02/06"` = cuota 2 de 6                     |
 | `totalAmount`  | Monto total de la compra cuando es en cuotas (Falabella)                    |
+| `currency`     | Moneda de `amount` (ISO 4217: `"CLP"`, `"USD"`), si el banco la informa (BChile TC) |
 
 ## Seguridad
 

@@ -35,6 +35,8 @@ export interface BankMovement {
   installments?: string;
   /** Monto total de la compra (distinto de amount cuando es en cuotas) */
   totalAmount?: number;
+  /** Moneda de `amount` (ISO 4217, ej: "CLP", "USD"), cuando el banco la informa */
+  currency?: string;
 }
 
 /** Saldo y movimientos de una cuenta bancaria */
